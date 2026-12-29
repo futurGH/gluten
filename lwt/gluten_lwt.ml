@@ -42,7 +42,7 @@ module IO_loop = struct
     let p, u = Lwt.wait () in
     Buffer.put
       ~f:(fun buf ~off ~len k ->
-        Lwt.on_success (Io.read socket buf ~off ~len) k)
+        Lwt.on_any (Io.read socket buf ~off ~len) k (Lwt.wakeup_later_exn u))
       read_buffer
       (fun n -> Lwt.wakeup_later u n);
     p
@@ -51,73 +51,127 @@ module IO_loop = struct
       type t fd.
       (module IO with type socket = fd)
       -> (module Gluten.RUNTIME with type t = t)
+      -> role:[ `Client | `Server ]
       -> t
       -> read_buffer_size:int
       -> fd
       -> unit Lwt.t
     =
-   fun (module Io) (module Runtime) t ~read_buffer_size socket ->
+   fun (module Io) (module Runtime) ~role t ~read_buffer_size socket ->
     let read_buffer = Buffer.create read_buffer_size in
     let read_loop_exited, notify_read_loop_exited = Lwt.wait () in
+    let write_loop_exited, notify_write_loop_exited = Lwt.wait () in
+    (* Resolved when the socket should be closed without waiting for both loops
+       to exit. Either of them may be waiting for something that won't happen
+       anymore, like the reader for a response to be sent. *)
+    let aborted, notify_aborted = Lwt.wait () in
+    let notify promise resolver =
+      if Lwt.is_sleeping promise then Lwt.wakeup_later resolver ()
+    in
+    let ignore_exn f = try f () with _exn -> () in
+    let abort exn =
+      notify aborted notify_aborted;
+      (* [report_write_result] calls back whoever is waiting for their output to
+         be sent. Report the exception first, so that they can't add more to a
+         response that nobody will receive. *)
+      ignore_exn (fun () -> Runtime.report_exn t exn);
+      ignore_exn (fun () -> Runtime.report_write_result t `Closed);
+      ignore_exn (fun () -> Runtime.shutdown t)
+    in
     let rec read_loop () =
       let rec read_loop_step () =
         match Runtime.next_read_operation t with
         | `Read ->
-          Lwt.catch
-            (fun () ->
-               read (module Io) socket read_buffer >|= fun (_ : int) ->
+          Lwt.try_bind
+            (fun () -> read (module Io) socket read_buffer)
+            (fun (_ : int) ->
                let (_ : int) = Buffer.get read_buffer ~f:(Runtime.read t) in
-               ())
-            (function
-               | End_of_file ->
+               read_loop_step ())
+            (fun exn ->
+               let read_eof () =
                  let (_ : int) =
                    Buffer.get read_buffer ~f:(Runtime.read_eof t)
                  in
+                 ()
+               in
+               match role, exn with
+               | _, _ when not (Lwt.is_sleeping aborted) -> Lwt.return_unit
+               | `Server, _ ->
+                 (* The client is gone. Don't ask for the next operation: if
+                    this was in the middle of a request, the runtime would try
+                    to send an error response and close the request body, which
+                    looks to the application like it has received all of it. *)
+                 notify aborted notify_aborted;
+                 ignore_exn read_eof;
                  Lwt.return_unit
-               | exn -> Lwt.fail exn)
-          >>= read_loop_step
+               | `Client, End_of_file ->
+                 read_eof ();
+                 read_loop_step ()
+               | `Client, exn ->
+                 abort exn;
+                 Lwt.return_unit)
         | `Yield ->
           Runtime.yield_reader t read_loop;
           Lwt.return_unit
         | `Close ->
-          Lwt.wakeup_later notify_read_loop_exited ();
+          notify read_loop_exited notify_read_loop_exited;
           Io.shutdown_receive socket;
           Lwt.return_unit
       in
       Lwt.async (fun () ->
         Lwt.catch read_loop_step (fun exn ->
-          Runtime.report_exn t exn;
+          (* Writing may still work, so let the runtime send a response. *)
+          notify read_loop_exited notify_read_loop_exited;
+          (try Runtime.report_exn t exn with exn -> abort exn);
           Lwt.return_unit))
     in
     let writev = Io.writev socket in
-    let write_loop_exited, notify_write_loop_exited = Lwt.wait () in
     let rec write_loop () =
       let rec write_loop_step () =
         match Runtime.next_write_operation t with
         | `Write io_vectors ->
           writev io_vectors >>= fun result ->
-          Runtime.report_write_result t result;
-          (* added check to exit loop on EPIPE  *)
-          if result != `Closed then
-              write_loop_step ()
-          else
+          (match role, result with
+          | _, `Ok _ ->
+            (try Runtime.report_write_result t result with
+             | _exn when role = `Server && Runtime.is_closed t ->
+               (* The output was sent, but whoever was waiting for that raised,
+                  for example by closing a websocket again. The client may still
+                  be receiving, so don't close the socket yet. *)
+               ());
+            write_loop_step ()
+          | `Server, `Closed ->
+            abort End_of_file;
             Lwt.return_unit
+          | `Client, `Closed ->
+            (* The server may have sent a response before it stopped reading. *)
+            notify write_loop_exited notify_write_loop_exited;
+            Runtime.report_write_result t result;
+            Lwt.return_unit)
         | `Yield ->
           Runtime.yield_writer t write_loop;
           Lwt.return_unit
         | `Close _ ->
-          Lwt.wakeup_later notify_write_loop_exited ();
+          notify write_loop_exited notify_write_loop_exited;
+          (* After closing a websocket, the client waits for the server to close
+             the connection. It may still be sending though, and closing the
+             socket now could make it lose what it hasn't received yet. *)
+          if role = `Server && Runtime.is_closed t then Io.shutdown_send socket;
           Lwt.return_unit
       in
       Lwt.async (fun () ->
         Lwt.catch write_loop_step (fun exn ->
-          Runtime.report_exn t exn;
+          abort exn;
           Lwt.return_unit))
     in
     read_loop ();
     write_loop ();
-    Lwt.join [ read_loop_exited; write_loop_exited ] >>= fun () ->
-    Io.close socket
+    Lwt.choose [ Lwt.join [ read_loop_exited; write_loop_exited ]; aborted ]
+    >>= fun () ->
+    Lwt.catch
+      (fun () -> Io.close socket)
+      (fun exn ->
+         if Lwt.is_sleeping aborted then Lwt.fail exn else Lwt.return_unit)
 end
 
 module Server (Io : IO) = struct
@@ -137,6 +191,7 @@ module Server (Io : IO) = struct
     IO_loop.start
       (module Io)
       (module Server)
+      ~role:`Server
       connection
       ~read_buffer_size
       socket
@@ -158,6 +213,7 @@ module Server (Io : IO) = struct
     IO_loop.start
       (module Io)
       (module Server)
+      ~role:`Server
       connection
       ~read_buffer_size
       socket
@@ -179,6 +235,7 @@ module Client (Io : IO) = struct
       IO_loop.start
         (module Io)
         (module Client_connection)
+        ~role:`Client
         connection
         ~read_buffer_size
         socket);

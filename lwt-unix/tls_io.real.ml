@@ -71,6 +71,7 @@ struct
          | exn -> Lwt.fail exn)
 
   let shutdown_receive _tls = ()
+  let shutdown_send _tls = ()
 end
 
 let null_auth ?ip:_ ~host:_ _ = Ok None

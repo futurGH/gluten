@@ -1,0 +1,4 @@
+(test
+ (name test_gluten_lwt)
+ (package gluten-lwt)
+ (libraries gluten-lwt))

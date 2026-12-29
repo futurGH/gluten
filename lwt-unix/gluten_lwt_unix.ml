@@ -42,11 +42,10 @@ module Io :
     match Lwt_unix.state socket with
     | Closed -> Lwt.return_unit
     | _ ->
-      Lwt.catch
-        (fun () ->
-           Lwt_unix.shutdown socket SHUTDOWN_ALL;
-           Lwt_unix.close socket)
-        (fun _exn -> Lwt.return_unit)
+      (* This fails if the peer has reset the connection, but the socket still
+         has to be closed. *)
+      (try Lwt_unix.shutdown socket SHUTDOWN_ALL with Unix.Unix_error _ -> ());
+      Lwt.catch (fun () -> Lwt_unix.close socket) (fun _exn -> Lwt.return_unit)
 
   let read socket bigstring ~off ~len =
     Lwt.catch
@@ -72,6 +71,7 @@ module Io :
       | Unix.Unix_error (Unix.ENOTCONN, _, _) -> ()
 
   let shutdown_receive socket = shutdown socket Unix.SHUTDOWN_RECEIVE
+  let shutdown_send socket = shutdown socket Unix.SHUTDOWN_SEND
 end
 
 module Server = struct
