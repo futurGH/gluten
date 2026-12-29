@@ -50,6 +50,9 @@ module Make_IO (Flow : Mirage_flow.S) :
 
   let shutdown (sock : socket) = Flow.close sock.flow
   let shutdown_receive sock = Lwt.async (fun () -> shutdown sock)
+
+  (* A flow can only be closed in both directions. *)
+  let shutdown_send _sock = ()
   let close = shutdown
 
   let buffered_read (sock : socket) len =

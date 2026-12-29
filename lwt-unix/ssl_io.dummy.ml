@@ -41,6 +41,7 @@ struct
   let read _ _bigstring ~off:_ ~len:_ = Lwt.fail_with "Ssl not available"
   let writev _ _iovecs = Lwt.fail_with "Ssl not available"
   let shutdown_receive _ = failwith "Ssl not available"
+  let shutdown_send _ = failwith "Ssl not available"
   let close _ = failwith "Ssl not available"
 end
 

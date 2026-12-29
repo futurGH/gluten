@@ -87,6 +87,7 @@ struct
    * full-duplex connection, as both sides must know that the underlying TLS
    * conection is closing. *)
   let shutdown_receive _ssl = ()
+  let shutdown_send _ssl = ()
 end
 
 let make_default_client ?alpn_protocols socket =
