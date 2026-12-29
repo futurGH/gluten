@@ -133,7 +133,12 @@ module IO_loop = struct
           writev io_vectors >>= fun result ->
           (match role, result with
           | _, `Ok _ ->
-            Runtime.report_write_result t result;
+            (try Runtime.report_write_result t result with
+             | _exn when role = `Server && Runtime.is_closed t ->
+               (* The output was sent, but whoever was waiting for that raised,
+                  for example by closing a websocket again. The client may still
+                  be receiving, so don't close the socket yet. *)
+               ());
             write_loop_step ()
           | `Server, `Closed ->
             abort End_of_file;

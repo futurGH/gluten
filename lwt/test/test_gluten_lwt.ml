@@ -33,6 +33,7 @@ module Protocol = struct
     ; mutable reader : unit -> unit
     ; mutable writer : unit -> unit
     ; on_read : unit -> unit
+    ; on_written : unit -> unit
     ; is_closed : bool
     }
 
@@ -60,6 +61,7 @@ module Protocol = struct
   let report_write_result t = function
     | `Ok _ ->
       record "written";
+      t.on_written ();
       t.write_operation <- `Yield
     | `Closed -> record "write closed"
 
@@ -91,6 +93,7 @@ let test
       ~read_operation
       ~write_operation
       ?(on_read = ignore)
+      ?(on_written = ignore)
       ?(is_closed = false)
       ?(continue = ignore)
       expected
@@ -104,6 +107,7 @@ let test
     ; reader = ignore
     ; writer = ignore
     ; on_read
+    ; on_written
     ; is_closed
     }
   in
@@ -214,6 +218,48 @@ let () =
       record "client disconnects";
       Lwt.wakeup_later_exn disconnect End_of_file)
     [ "read"; "shutdown send"; "client disconnects"; "read eof"; "close" ];
+
+  (* What's left has to be sent, and the client may still be receiving it. *)
+  let eof, disconnect = Lwt.wait () in
+  let raises = ref true in
+  test
+    "server: a callback raises, but the protocol is closed"
+    ~role:`Server
+    ~reads:[ eof ]
+    ~writes:[ Lwt.return (`Ok 1); Lwt.return (`Ok 1) ]
+    ~read_operation:`Read
+    ~write_operation:`Write
+    ~on_written:(fun () ->
+      if !raises
+      then (
+        raises := false;
+        failwith "oops"))
+    ~is_closed:true
+    ~continue:(fun t ->
+      t.write_operation <- `Close;
+      t.writer ();
+      record "client disconnects";
+      Lwt.wakeup_later_exn disconnect End_of_file)
+    [ "written"
+    ; "written"
+    ; "shutdown send"
+    ; "client disconnects"
+    ; "read eof"
+    ; "close"
+    ];
+  test
+    "server: a callback raises"
+    ~role:`Server
+    ~writes:[ Lwt.return (`Ok 1) ]
+    ~read_operation:`Read
+    ~write_operation:`Write
+    ~on_written:(fun () -> failwith "oops")
+    [ "written"
+    ; Printexc.to_string (Failure "oops")
+    ; "write closed"
+    ; "shutdown"
+    ; "close"
+    ];
 
   test
     "server: the protocol raises an exception and sends a response"
